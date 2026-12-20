@@ -1,0 +1,21 @@
+﻿# Thư mục đóng gói & build tạm
+build/
+dist/
+*.spec
+
+# Dữ liệu tải về & file nhạy cảm
+downloads/
+cookies.txt
+*.cookie
+
+# Môi trường & cache Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# File nhị phân nặng (tải riêng hoặc đưa lên GitHub Releases)
+ffmpeg.exe
+ffprobe.exe
+*.exe
+*.zip
