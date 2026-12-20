@@ -107,8 +107,8 @@ class DownloaderApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Công cụ tải Đa nền tảng HD (Không Logo)")
-        self.root.geometry("710x640")
-        self.root.minsize(650, 580)
+        self.root.geometry("760x710")
+        self.root.minsize(680, 640)
 
         # Gắn icon cho thanh tiêu đề cửa sổ & Taskbar
         icon_file = resource_path("app.ico")
@@ -119,8 +119,20 @@ class DownloaderApp:
                 pass
 
         self.is_downloading = False
+        self.is_fetching_name = False
+        self.is_editing_name = False
+        self._fetch_seq = 0
+        self._url_debounce_id = None
+        self._last_fetched_url = ""
+        self._original_fetched_name = ""
 
         self.url_var = tk.StringVar()
+        self.filename_var = tk.StringVar()
+        self.name_hint_var = tk.StringVar(
+            value="Dán link để tự động lấy tên • Nhấp đúp vào ô tên để sửa tùy ý"
+        )
+        self.opt_quality_suffix = tk.BooleanVar(value=False)
+
         self.opt_video = tk.BooleanVar(value=True)
         self.opt_audio = tk.BooleanVar(value=False)
         self.opt_image = tk.BooleanVar(value=False)
@@ -141,25 +153,69 @@ class DownloaderApp:
         self.status_var = tk.StringVar(value="Sẵn sàng.")
 
         self._build_ui()
+        self.url_var.trace_add("write", self._on_url_changed)
 
     def _build_ui(self):
         main_frame = ttk.Frame(self.root, padding=14)
         main_frame.pack(fill=tk.BOTH, expand=True)
 
-        # --- KHU VỰC 1: DÁN LINK ---
+        # --- KHU VỰC 1: DÁN LINK & XEM / SỬA TÊN FILE ---
         link_frame = ttk.LabelFrame(
-            main_frame, text=" 1. Link Video / Ảnh (TikTok, Douyin, YouTube, Facebook...) ", padding=10
+            main_frame, text=" 1. Link Video / Ảnh & Tên file tải về ", padding=10
         )
         link_frame.pack(fill=tk.X, pady=(0, 10))
 
         link_row = ttk.Frame(link_frame)
-        link_row.pack(fill=tk.X)
+        link_row.pack(fill=tk.X, pady=(0, 8))
 
+        ttk.Label(link_row, text="Đường dẫn:", width=11).pack(side=tk.LEFT)
         self.url_entry = ttk.Entry(link_row, textvariable=self.url_var, font=("Segoe UI", 10))
         self.url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.url_entry.bind("<Return>", lambda _e: self.fetch_filename())
 
-        ttk.Button(link_row, text="Dán link", width=10, command=self.paste_clipboard).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(link_row, text="Xóa", width=7, command=lambda: self.url_var.set("")).pack(side=tk.LEFT)
+        ttk.Button(link_row, text="Dán link", width=9, command=self.paste_clipboard).pack(side=tk.LEFT, padx=(0, 4))
+        self.fetch_btn = ttk.Button(link_row, text="Lấy tên", width=9, command=self.fetch_filename)
+        self.fetch_btn.pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(link_row, text="Xóa", width=6, command=self.clear_inputs).pack(side=tk.LEFT)
+
+        # Dòng hiển thị & nhấp đúp sửa tên file
+        name_row = ttk.Frame(link_frame)
+        name_row.pack(fill=tk.X, pady=(0, 4))
+
+        ttk.Label(name_row, text="Tên file lưu:", width=11).pack(side=tk.LEFT)
+        self.filename_entry = ttk.Entry(
+            name_row,
+            textvariable=self.filename_var,
+            font=("Segoe UI", 10),
+            state="readonly",
+        )
+        self.filename_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.filename_entry.bind("<Double-Button-1>", self._start_edit_filename)
+        self.filename_entry.bind("<Return>", self._finish_edit_filename)
+        self.filename_entry.bind("<Escape>", self._cancel_edit_filename)
+        self.filename_entry.bind("<FocusOut>", self._on_filename_focus_out)
+
+        self.edit_name_btn = ttk.Button(
+            name_row, text="Sửa tên", width=11, command=self._toggle_edit_filename
+        )
+        self.edit_name_btn.pack(side=tk.LEFT)
+
+        # Dòng gợi ý & tùy chọn hậu tố
+        name_meta_row = ttk.Frame(link_frame)
+        name_meta_row.pack(fill=tk.X)
+
+        ttk.Label(name_meta_row, text="", width=11).pack(side=tk.LEFT)
+        ttk.Label(
+            name_meta_row,
+            textvariable=self.name_hint_var,
+            font=("Segoe UI", 8),
+            foreground="#4B5563",
+        ).pack(side=tk.LEFT)
+        ttk.Checkbutton(
+            name_meta_row,
+            text="Thêm hậu tố chất lượng (_Goc, _1080p, _192k)",
+            variable=self.opt_quality_suffix,
+        ).pack(side=tk.RIGHT)
 
         # --- KHU VỰC 2: TÙY CHỌN NỘI DUNG, CHẤT LƯỢNG VIDEO & ÂM THANH ---
         opt_frame = ttk.LabelFrame(main_frame, text=" 2. Tùy chọn nội dung & Chất lượng tải về ", padding=10)
@@ -262,6 +318,249 @@ class DownloaderApp:
         else:
             self.log("[Lưu ý] Chưa cài curl-cffi. Hãy chạy: pip install -U curl-cffi")
 
+    # --- QUẢN LÝ TÊN FILE TRƯỚC KHI TẢI ---
+    def _set_filename_display(self, text: str, keep_readonly: bool = True):
+        """Ghi trực tiếp tên file lên ô Entry (kể cả khi đang readonly) và cuộn về đầu dòng."""
+        self.filename_entry.configure(state="normal")
+        self.filename_entry.delete(0, tk.END)
+        if text:
+            self.filename_entry.insert(0, text)
+            self.filename_entry.xview_moveto(0)
+        self.filename_var.set(text)
+        if keep_readonly and not self.is_editing_name:
+            self.filename_entry.configure(state="readonly")
+
+    def _cancel_debounce(self):
+        if self._url_debounce_id is not None:
+            try:
+                self.root.after_cancel(self._url_debounce_id)
+            except Exception:
+                pass
+            self._url_debounce_id = None
+
+    def _on_url_changed(self, *_args):
+        current = self.extract_clean_url(self.url_var.get().strip())
+        if current and current == self._last_fetched_url:
+            return
+
+        self._cancel_debounce()
+        self._fetch_seq += 1
+        self.is_fetching_name = False
+        if not self.is_downloading:
+            self.fetch_btn.configure(state="normal")
+
+        self._last_fetched_url = ""
+        self._original_fetched_name = ""
+        if self.is_editing_name:
+            self._lock_filename_entry()
+
+        if not current:
+            self._set_filename_display("")
+            self.name_hint_var.set(
+                "Dán link để tự động lấy tên • Nhấp đúp vào ô tên để sửa tùy ý"
+            )
+            return
+
+        self._set_filename_display("")
+        self.name_hint_var.set("Đã nhận link mới, đang tự động lấy tên...")
+        self._url_debounce_id = self.root.after(450, self.fetch_filename)
+
+    def clear_inputs(self):
+        self._cancel_debounce()
+        self._fetch_seq += 1
+        self.is_fetching_name = False
+        if not self.is_downloading:
+            self.fetch_btn.configure(state="normal")
+        self._last_fetched_url = ""
+        self._original_fetched_name = ""
+        self._lock_filename_entry()
+        self.url_var.set("")
+        self._set_filename_display("")
+        self.name_hint_var.set("Dán link để tự động lấy tên • Nhấp đúp vào ô tên để sửa tùy ý")
+
+    def _start_edit_filename(self, _event=None):
+        if self.is_downloading:
+            return
+        self.is_editing_name = True
+        self.filename_entry.configure(state="normal")
+        if self.filename_entry.get().strip() == "Đang lấy tên file...":
+            self.filename_entry.delete(0, tk.END)
+        self.filename_entry.focus_set()
+        self.filename_entry.select_range(0, tk.END)
+        self.filename_entry.icursor(tk.END)
+        self.edit_name_btn.configure(text="Xác nhận")
+        self.name_hint_var.set("Đang sửa tên • Nhấn Enter để lưu hoặc Esc để hoàn tác")
+
+    def _lock_filename_entry(self):
+        self.is_editing_name = False
+        self.filename_entry.configure(state="readonly")
+        self.edit_name_btn.configure(text="Sửa tên")
+
+    def _finish_edit_filename(self, _event=None):
+        if not self.is_editing_name:
+            return
+        cleaned = self.safe_filename(self.filename_entry.get())
+        self._lock_filename_entry()
+        self._set_filename_display(cleaned)
+        if cleaned:
+            self.name_hint_var.set("Đã lưu tên tùy chỉnh • Nhấp đúp vào ô tên nếu muốn sửa lại")
+        else:
+            self.name_hint_var.set("Tên trống (sẽ tự dùng tiêu đề gốc khi tải)")
+
+    def _cancel_edit_filename(self, _event=None):
+        if not self.is_editing_name:
+            return
+        self._lock_filename_entry()
+        self._set_filename_display(self._original_fetched_name)
+        self.name_hint_var.set("Đã khôi phục tên gốc • Nhấp đúp vào ô tên để sửa tùy ý")
+
+    def _on_filename_focus_out(self, _event=None):
+        if self.is_editing_name:
+            self._finish_edit_filename()
+
+    def _toggle_edit_filename(self):
+        if self.is_editing_name:
+            self._finish_edit_filename()
+        else:
+            self._start_edit_filename()
+
+    def fetch_filename(self):
+        if self.is_downloading:
+            return
+        self._cancel_debounce()
+        url = self.extract_clean_url(self.url_var.get().strip())
+        if not url:
+            return
+
+        self._fetch_seq += 1
+        seq = self._fetch_seq
+        self.is_fetching_name = True
+        self.fetch_btn.configure(state="disabled")
+        self._lock_filename_entry()
+        self._set_filename_display("Đang lấy tên file...")
+        self.name_hint_var.set("Đang đọc tiêu đề từ liên kết...")
+
+        thread = threading.Thread(
+            target=self._fetch_filename_worker, args=(url, seq), daemon=True
+        )
+        thread.start()
+
+    def _fetch_filename_worker(self, url: str, seq: int):
+        title = ""
+        err_msg = ""
+        try:
+            title = self._extract_title_from_url(url)
+        except Exception as e:
+            err_msg = str(e)
+
+        def _apply():
+            if seq != self._fetch_seq:
+                return
+            self.is_fetching_name = False
+            if not self.is_downloading:
+                self.fetch_btn.configure(state="normal")
+
+            clean_title = self.safe_filename(title)
+            if clean_title:
+                self._last_fetched_url = url
+                self._original_fetched_name = clean_title
+                self._set_filename_display(clean_title)
+                self.name_hint_var.set("Nhấp đúp vào ô tên để sửa tùy ý trước khi tải")
+                self.log(f"[Tên file dự kiến] {clean_title}")
+            else:
+                self._set_filename_display("")
+                self.name_hint_var.set("Không tự lấy được tên • Bạn vẫn có thể nhấp đúp để tự đặt tên")
+                if err_msg:
+                    self.log(f"[Cảnh báo lấy tên] {err_msg}")
+
+        self.root.after(0, _apply)
+
+    def _extract_title_from_url(self, url: str) -> str:
+        url_lower = url.lower()
+        is_douyin = ("douyin.com" in url_lower) or ("iesdouyin.com" in url_lower)
+        is_tiktok = "tiktok.com" in url_lower
+
+        # 1. Douyin: lấy tiêu đề (desc) từ trang di động
+        if is_douyin and HAS_CFFI and cffi_requests is not None:
+            aweme_id = self.extract_douyin_id(url)
+            if not aweme_id:
+                r_redir = cffi_requests.get(
+                    url, headers=MOBILE_HEADERS, impersonate="chrome", allow_redirects=True, timeout=15
+                )
+                aweme_id = self.extract_douyin_id(str(r_redir.url))
+            if aweme_id:
+                for share_type in ("video", "note"):
+                    share_url = f"https://www.iesdouyin.com/share/{share_type}/{aweme_id}/"
+                    resp = cffi_requests.get(
+                        share_url, headers=MOBILE_HEADERS, impersonate="chrome", allow_redirects=True, timeout=15
+                    )
+                    m = re.search(
+                        r"window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*;?\s*</script>",
+                        resp.text,
+                        re.DOTALL,
+                    )
+                    if m:
+                        item = self.find_first_item(json.loads(m.group(1)))
+                        if item:
+                            desc = (item.get("desc") or "").strip()
+                            if desc:
+                                return desc
+                            author = (item.get("author") or {}).get("nickname") or "douyin"
+                            return f"{author}_{aweme_id}"
+
+        # 2. TikTok Photo (/photo/): đọc desc từ JSON trang web
+        resolved_url = url
+        if is_tiktok and HAS_CFFI and cffi_requests is not None:
+            if any(k in url_lower for k in ("vt.tiktok.com", "vm.tiktok.com", "/t/")):
+                try:
+                    r_tk = cffi_requests.get(
+                        url, headers=DESKTOP_HEADERS, impersonate="chrome", allow_redirects=True, timeout=15
+                    )
+                    resolved_url = str(r_tk.url)
+                except Exception:
+                    pass
+            if "/photo/" in resolved_url.lower():
+                resp = cffi_requests.get(
+                    resolved_url, headers=DESKTOP_HEADERS, impersonate="chrome", allow_redirects=True, timeout=15
+                )
+                m = re.search(
+                    r'<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
+                    resp.text,
+                    re.DOTALL,
+                )
+                if m:
+                    item = self.find_tiktok_item_struct(json.loads(m.group(1)))
+                    if item:
+                        desc = (item.get("desc") or "").strip()
+                        if desc:
+                            return desc
+                        author = (
+                            (item.get("author") or {}).get("uniqueId")
+                            or (item.get("author") or {}).get("nickname")
+                            or "tiktok"
+                        )
+                        return f"{author}_{item.get('id') or 'photo'}"
+
+        # 3. YouTube, TikTok Video, Facebook & các nền tảng khác qua yt-dlp
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "skip_download": True,
+            "extract_flat": False,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(resolved_url, download=False)
+            if isinstance(info, dict):
+                return (
+                    info.get("title")
+                    or info.get("fulltitle")
+                    or info.get("description")
+                    or info.get("id")
+                    or ""
+                )
+        return ""
+
     # --- HÀM TIỆN ÍCH GIAO DIỆN ---
     def _on_select_quality(self, chosen_key: str):
         self.selected_quality = chosen_key
@@ -287,6 +586,7 @@ class DownloaderApp:
         try:
             text = self.root.clipboard_get().strip()
             self.url_var.set(text)
+            self.fetch_filename()
         except tk.TclError:
             pass
 
@@ -302,11 +602,14 @@ class DownloaderApp:
             os.startfile(folder)
 
     def log(self, message: str):
+        safe_msg = "".join(ch for ch in str(message) if ord(ch) <= 0xFFFF)
+
         def _append():
             self.log_text.configure(state="normal")
-            self.log_text.insert(tk.END, message + "\n")
+            self.log_text.insert(tk.END, safe_msg + "\n")
             self.log_text.see(tk.END)
             self.log_text.configure(state="disabled")
+
         self.root.after(0, _append)
 
     def set_status(self, text: str, percent: float = None):
@@ -322,9 +625,18 @@ class DownloaderApp:
         return match.group(0) if match else ""
 
     @staticmethod
-    def safe_filename(name: str) -> str:
-        cleaned = re.sub(r'[\\/*?:"<>|\r\n]+', "_", (name or "").strip())
-        return cleaned[:60].strip(" .") or "media"
+    def safe_filename(name: str, max_len: int = 140) -> str:
+        """Làm sạch tên file chuẩn Windows, giữ tiếng Việt và loại bỏ ký tự gây lỗi Tkinter."""
+        if not name:
+            return ""
+        cleaned = "".join(ch for ch in name if ord(ch) <= 0xFFFF)
+        cleaned = re.sub(r'[\\/*?:"<>|]+', " - ", cleaned)
+        cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
+        cleaned = re.sub(r"(\s*-\s*){2,}", " - ", cleaned)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ._-")
+        if len(cleaned) > max_len:
+            cleaned = cleaned[:max_len].rstrip(" ._-")
+        return cleaned
 
     @staticmethod
     def extract_douyin_id(url: str) -> str:
@@ -571,6 +883,57 @@ class DownloaderApp:
         details.append(f"Dung lượng: {size_mb:.2f} MB")
         return " | ".join(details)
 
+    # --- GHI THẺ METADATA TITLE BẰNG FFMPEG (KHÔNG MÃ HÓA LẠI) ---
+    def _embed_title_metadata(self, filepath: str, title: str):
+        """Ghi thẻ Title vào metadata của file MP4 / M4A / MP3 (hiện chuẩn trong cột Title của Windows)."""
+        clean_title = (title or "").strip()
+        if not clean_title or not os.path.exists(filepath):
+            return
+
+        root, ext = os.path.splitext(filepath)
+        ext_lower = ext.lower()
+        if ext_lower not in (".mp4", ".m4a", ".mp3", ".mkv", ".webm", ".mov"):
+            return
+
+        temp_path = f"{root}._meta_tmp{ext}"
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        cmd = [
+            "ffmpeg", "-y", "-i", filepath,
+            "-map", "0", "-map_metadata", "0",
+            "-c", "copy",
+            "-metadata", f"title={clean_title}",
+        ]
+        if ext_lower == ".mp3":
+            # Chuẩn ID3v2.3 giúp Windows Explorer & máy nghe nhạc đọc tiếng Việt ổn định nhất
+            cmd.extend(["-id3v2_version", "3"])
+        elif ext_lower in (".mp4", ".m4a", ".mov"):
+            cmd.extend(["-movflags", "+faststart"])
+        cmd.append(temp_path)
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=creationflags,
+                timeout=60,
+            )
+            if proc.returncode == 0 and os.path.exists(temp_path) and os.path.getsize(temp_path) > 0:
+                os.replace(temp_path, filepath)
+                self.log(f"[Metadata] Đã ghi thẻ Title: {clean_title}")
+            else:
+                self.log("[Cảnh báo] Không thể cập nhật thẻ Title metadata (file gốc vẫn an toàn).")
+        except FileNotFoundError:
+            self.log("[Cảnh báo] Không tìm thấy ffmpeg để ghi thẻ Title metadata.")
+        except Exception as e:
+            self.log(f"[Cảnh báo] Lỗi ghi thẻ Title metadata: {e}")
+        finally:
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except Exception:
+                    pass
+
     # --- TẢI FILE TRỰC TIẾP & TÁCH ÂM THANH BẰNG FFMPEG ---
     def _stream_download(self, media_url: str, filepath: str, label: str, referer: str = "", use_desktop: bool = False):
         headers = {
@@ -606,16 +969,18 @@ class DownloaderApp:
                     pct = (downloaded / total) * 100
                     self.set_status(f"Đang tải {label}... {pct:.1f}%", pct)
 
-    def _extract_audio_ffmpeg(self, input_path: str, output_path: str, audio_format: str):
+    def _extract_audio_ffmpeg(self, input_path: str, output_path: str, audio_format: str, title: str = ""):
         _, bitrate_num, _, _, label = self.get_audio_meta(audio_format)
         self.set_status(f"Đang tách âm thanh ({label})...", 95)
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        clean_title = (title or "").strip()
+        meta_args = ["-metadata", f"title={clean_title}"] if clean_title else []
 
         try:
             if audio_format == "m4a":
                 cmd_copy = [
                     "ffmpeg", "-y", "-i", input_path,
-                    "-vn", "-c:a", "copy", "-movflags", "+faststart",
+                    "-vn", "-c:a", "copy", *meta_args, "-movflags", "+faststart",
                     output_path,
                 ]
                 proc = subprocess.run(
@@ -624,7 +989,7 @@ class DownloaderApp:
                 if proc.returncode != 0:
                     cmd_aac = [
                         "ffmpeg", "-y", "-i", input_path,
-                        "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                        "-vn", "-c:a", "aac", "-b:a", "192k", *meta_args, "-movflags", "+faststart",
                         output_path,
                     ]
                     proc = subprocess.run(
@@ -634,6 +999,7 @@ class DownloaderApp:
                 cmd_mp3 = [
                     "ffmpeg", "-y", "-i", input_path,
                     "-vn", "-c:a", "libmp3lame", "-b:a", f"{bitrate_num}k",
+                    "-id3v2_version", "3", *meta_args,
                     output_path,
                 ]
                 proc = subprocess.run(
@@ -644,9 +1010,13 @@ class DownloaderApp:
 
         if proc.returncode != 0:
             raise RuntimeError(f"FFmpeg không thể tách âm thanh sang {label} từ file này.")
+        if clean_title:
+            self.log(f"[Metadata] Đã ghi thẻ Title: {clean_title}")
 
     # --- BỘ TÁCH BỘ ẢNH TIKTOK (/photo/ SLIDESHOW) ---
-    def _download_tiktok_photo(self, url, want_video, want_audio, want_image, audio_format, output_dir):
+    def _download_tiktok_photo(
+        self, url, want_video, want_audio, want_image, audio_format, output_dir, custom_name, add_suffix
+    ):
         os.makedirs(output_dir, exist_ok=True)
         success_list = []
 
@@ -674,18 +1044,24 @@ class DownloaderApp:
             except Exception as e:
                 self.log(f"[Cảnh báo] Không đọc trực tiếp được dữ liệu bộ ảnh TikTok: {e}")
 
+        base_name = custom_name
+        if not base_name and item:
+            desc = self.safe_filename(item.get("desc") or "")
+            author = self.safe_filename(
+                (item.get("author") or {}).get("uniqueId")
+                or (item.get("author") or {}).get("nickname")
+                or "tiktok"
+            )
+            item_id = str(item.get("id") or "photo")
+            base_name = desc or f"{author}_{item_id}"
+            self.root.after(0, lambda n=base_name: self._set_filename_display(n))
+        base_name = base_name or "tiktok_photo"
+
         # 1. Tải toàn bộ bộ ảnh Slideshow (JPG)
         images_downloaded = False
         if want_image and item:
             images = (item.get("imagePost") or {}).get("images") or []
             if images:
-                author = self.safe_filename(
-                    (item.get("author") or {}).get("uniqueId")
-                    or (item.get("author") or {}).get("nickname")
-                    or "tiktok"
-                )
-                item_id = str(item.get("id") or "photo")
-                base_name = f"{author}_{item_id}"
                 img_count = 0
                 for idx, img_obj in enumerate(images, start=1):
                     urls = ((img_obj.get("imageURL") or {}).get("urlList")) or []
@@ -711,22 +1087,17 @@ class DownloaderApp:
         if want_audio and item and HAS_CFFI and cffi_requests is not None:
             music_url = (item.get("music") or {}).get("playUrl") or ""
             if music_url:
-                author = self.safe_filename(
-                    (item.get("author") or {}).get("uniqueId")
-                    or (item.get("author") or {}).get("nickname")
-                    or "tiktok"
-                )
-                item_id = str(item.get("id") or "photo")
                 _, _, a_ext, a_suffix, a_label = self.get_audio_meta(audio_format)
-                audio_path = os.path.join(output_dir, f"{author}_{item_id}_{a_suffix}.{a_ext}")
-                temp_music = os.path.join(output_dir, f"{author}_{item_id}_tmp_audio")
+                sfx = f"_{a_suffix}" if add_suffix else ""
+                audio_path = os.path.join(output_dir, f"{base_name}{sfx}.{a_ext}")
+                temp_music = os.path.join(output_dir, f"{base_name}_tmp_audio")
                 try:
                     self.log(f"[TikTok Photo] Đang tải nhạc nền ({a_label})...")
                     self._stream_download(
                         music_url, temp_music, f"Audio ({a_label})",
                         referer="https://www.tiktok.com/", use_desktop=True
                     )
-                    self._extract_audio_ffmpeg(temp_music, audio_path, audio_format)
+                    self._extract_audio_ffmpeg(temp_music, audio_path, audio_format, title=base_name)
                     info_str = self._inspect_audio_file(audio_path)
                     if info_str:
                         self.log(f"[Thông tin Audio] {info_str}")
@@ -742,7 +1113,8 @@ class DownloaderApp:
         need_image_fb = want_image and not images_downloaded
         if need_audio_fb or need_image_fb:
             fb_list = self._download_with_ytdlp(
-                url, False, need_audio_fb, need_image_fb, "best", audio_format, output_dir, False
+                url, False, need_audio_fb, need_image_fb, "best", audio_format,
+                output_dir, False, base_name, add_suffix
             )
             success_list.extend(fb_list)
 
@@ -751,7 +1123,9 @@ class DownloaderApp:
         return success_list
 
     # --- BỘ TÁCH DOUYIN QUA TRANG DI ĐỘNG (KHÔNG CẦN COOKIE) ---
-    def _download_douyin_mobile(self, url, want_video, want_audio, want_image, quality, audio_format, output_dir):
+    def _download_douyin_mobile(
+        self, url, want_video, want_audio, want_image, quality, audio_format, output_dir, custom_name, add_suffix
+    ):
         if not HAS_CFFI or cffi_requests is None:
             raise RuntimeError("Chưa cài thư viện curl-cffi.")
 
@@ -790,9 +1164,16 @@ class DownloaderApp:
         if not item:
             raise RuntimeError("Không đọc được dữ liệu _ROUTER_DATA từ trang di động Douyin.")
 
-        author = self.safe_filename(item.get("author", {}).get("nickname"))
-        base_name = f"{author}_{aweme_id}"
+        if custom_name:
+            base_name = custom_name
+        else:
+            desc = self.safe_filename(item.get("desc") or "")
+            author = self.safe_filename((item.get("author") or {}).get("nickname") or "douyin")
+            base_name = desc or f"{author}_{aweme_id}"
+            self.root.after(0, lambda n=base_name: self._set_filename_display(n))
+
         q_tag = "Goc" if quality == "best" else f"{quality}p"
+        v_sfx = f"_{q_tag}" if add_suffix else ""
         success_list = []
 
         images_data = item.get("images") or []
@@ -811,9 +1192,10 @@ class DownloaderApp:
             if is_slideshow and not video_url:
                 self.log("[Douyin] Bài đăng này là bộ ảnh (Slideshow), không có video MP4.")
             elif video_url:
-                saved_video_path = os.path.join(output_dir, f"{base_name}_{q_tag}.mp4")
-                self.log(f"[Douyin] Đang tải Video MP4 ({q_tag})...")
+                saved_video_path = os.path.join(output_dir, f"{base_name}{v_sfx}.mp4")
+                self.log(f"[Douyin] Đang tải Video MP4 ({q_tag}) -> {os.path.basename(saved_video_path)}")
                 self._stream_download(video_url, saved_video_path, f"Video {q_tag}")
+                self._embed_title_metadata(saved_video_path, base_name)
                 info_str = self._inspect_video_file(saved_video_path)
                 if info_str:
                     self.log(f"[Thông tin Video] {info_str}")
@@ -824,10 +1206,11 @@ class DownloaderApp:
         # 2. Tải & tách Audio theo định dạng đã chọn
         if want_audio:
             _, _, a_ext, a_suffix, a_label = self.get_audio_meta(audio_format)
-            audio_path = os.path.join(output_dir, f"{base_name}_{a_suffix}.{a_ext}")
+            a_sfx = f"_{a_suffix}" if add_suffix else ""
+            audio_path = os.path.join(output_dir, f"{base_name}{a_sfx}.{a_ext}")
 
             if saved_video_path and os.path.exists(saved_video_path):
-                self._extract_audio_ffmpeg(saved_video_path, audio_path, audio_format)
+                self._extract_audio_ffmpeg(saved_video_path, audio_path, audio_format, title=base_name)
                 info_str = self._inspect_audio_file(audio_path)
                 if info_str:
                     self.log(f"[Thông tin Audio] {info_str}")
@@ -837,7 +1220,7 @@ class DownloaderApp:
                 try:
                     self.log(f"[Douyin] Đang tải luồng âm thanh để xuất {a_label}...")
                     self._stream_download(video_url, temp_video, "Audio")
-                    self._extract_audio_ffmpeg(temp_video, audio_path, audio_format)
+                    self._extract_audio_ffmpeg(temp_video, audio_path, audio_format, title=base_name)
                     info_str = self._inspect_audio_file(audio_path)
                     if info_str:
                         self.log(f"[Thông tin Audio] {info_str}")
@@ -852,7 +1235,7 @@ class DownloaderApp:
                     try:
                         self.log(f"[Douyin] Đang tải nhạc nền để xuất {a_label}...")
                         self._stream_download(music_urls[0], temp_music, f"Audio ({a_label})")
-                        self._extract_audio_ffmpeg(temp_music, audio_path, audio_format)
+                        self._extract_audio_ffmpeg(temp_music, audio_path, audio_format, title=base_name)
                         info_str = self._inspect_audio_file(audio_path)
                         if info_str:
                             self.log(f"[Thông tin Audio] {info_str}")
@@ -886,7 +1269,7 @@ class DownloaderApp:
                     or []
                 )
                 if cover_urls:
-                    cover_path = os.path.join(output_dir, f"{base_name}_cover.jpg")
+                    cover_path = os.path.join(output_dir, f"{base_name}.jpg")
                     self.log("[Douyin] Đang tải ảnh bìa chất lượng gốc...")
                     self._stream_download(cover_urls[0], cover_path, "Ảnh bìa")
                     success_list.append("Ảnh bìa JPG")
@@ -909,11 +1292,20 @@ class DownloaderApp:
         elif status == "finished":
             self.set_status("Đã tải xong dữ liệu, đang xử lý file...", 100)
 
-    def _base_opts(self, output_dir: str, is_douyin: bool, name_suffix: str = "") -> dict:
+    def _base_opts(
+        self, output_dir: str, is_douyin: bool, name_suffix: str = "", custom_name: str = ""
+    ) -> dict:
         os.makedirs(output_dir, exist_ok=True)
         suffix = f"_{name_suffix}" if name_suffix else ""
+
+        if custom_name:
+            escaped_name = custom_name.replace("%", "%%")
+            tmpl = f"{escaped_name}{suffix}.%(ext)s"
+        else:
+            tmpl = f"%(title,id).140s{suffix}.%(ext)s"
+
         opts = {
-            "outtmpl": os.path.join(output_dir, f"%(uploader|unknown)s_%(id)s{suffix}.%(ext)s"),
+            "outtmpl": os.path.join(output_dir, tmpl),
             "windowsfilenames": True,
             "noplaylist": True,
             "quiet": True,
@@ -931,14 +1323,33 @@ class DownloaderApp:
                 pass
         return opts
 
-    def _download_with_ytdlp(self, url, want_video, want_audio, want_image, quality, audio_format, output_dir, is_douyin):
+    def _download_with_ytdlp(
+        self, url, want_video, want_audio, want_image, quality, audio_format,
+        output_dir, is_douyin, custom_name, add_suffix
+    ):
         success_list = []
         q_tag = "Goc" if quality == "best" else f"{quality}p"
         image_done_with_video = False
 
+        # Nếu người dùng chưa kịp lấy tên trước khi bấm tải, tự động lấy tiêu đề chuẩn ngay tại đây
+        resolved_name = custom_name
+        if not resolved_name:
+            try:
+                self.set_status("Đang lấy tiêu đề video...", 5)
+                fetched_title = self._extract_title_from_url(url)
+                if fetched_title:
+                    resolved_name = self.safe_filename(fetched_title)
+                    self.root.after(0, lambda n=resolved_name: self._set_filename_display(n))
+                    self.log(f"[Tên file] {resolved_name}")
+            except Exception:
+                pass
+
         if want_video:
             self.set_status(f"Đang tải Video ({q_tag})...", 0)
-            opts = self._base_opts(output_dir, is_douyin, name_suffix=q_tag)
+            v_suffix = q_tag if add_suffix else ""
+            opts = self._base_opts(
+                output_dir, is_douyin, name_suffix=v_suffix, custom_name=resolved_name
+            )
             if quality == "best":
                 fmt = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
             else:
@@ -963,6 +1374,9 @@ class DownloaderApp:
                     raw_path = ydl.prepare_filename(info)
                     mp4_path = os.path.splitext(raw_path)[0] + ".mp4"
                     final_path = mp4_path if os.path.exists(mp4_path) else raw_path
+                    meta_title = resolved_name or os.path.splitext(os.path.basename(final_path))[0]
+                    self._embed_title_metadata(final_path, meta_title)
+                    self.log(f"[Đã lưu Video] {os.path.basename(final_path)}")
                     info_str = self._inspect_video_file(final_path)
                     if info_str:
                         self.log(f"[Thông tin Video] {info_str}")
@@ -979,7 +1393,10 @@ class DownloaderApp:
         if want_audio:
             a_codec, a_bitrate, a_ext, a_suffix, a_label = self.get_audio_meta(audio_format)
             self.set_status(f"Đang tải & tách Audio ({a_label})...", 0)
-            opts = self._base_opts(output_dir, is_douyin, name_suffix=a_suffix)
+            sfx = a_suffix if add_suffix else ""
+            opts = self._base_opts(
+                output_dir, is_douyin, name_suffix=sfx, custom_name=resolved_name
+            )
             opts.update({
                 "format": "bestaudio[ext=m4a]/bestaudio/best" if a_codec == "m4a" else "bestaudio/best",
                 "postprocessors": [{
@@ -992,6 +1409,9 @@ class DownloaderApp:
                 info = ydl.extract_info(url, download=True)
                 raw_path = ydl.prepare_filename(info)
                 final_audio = os.path.splitext(raw_path)[0] + f".{a_ext}"
+                meta_title = resolved_name or os.path.splitext(os.path.basename(final_audio))[0]
+                self._embed_title_metadata(final_audio, meta_title)
+                self.log(f"[Đã lưu Audio] {os.path.basename(final_audio)}")
                 info_str = self._inspect_audio_file(final_audio)
                 if info_str:
                     self.log(f"[Thông tin Audio] {info_str}")
@@ -999,7 +1419,7 @@ class DownloaderApp:
 
         if want_image and not image_done_with_video:
             self.set_status("Đang tải Hình ảnh (JPG)...", 0)
-            opts = self._base_opts(output_dir, is_douyin)
+            opts = self._base_opts(output_dir, is_douyin, custom_name=resolved_name)
             opts.update({
                 "skip_download": True,
                 "writethumbnail": True,
@@ -1026,11 +1446,23 @@ class DownloaderApp:
             messagebox.showwarning("Chưa có link", "Vui lòng dán đường dẫn Video / Ảnh hợp lệ.")
             return
 
+        self._cancel_debounce()
+        if self.is_editing_name:
+            self._finish_edit_filename()
+
+        raw_custom_name = self.filename_entry.get().strip()
+        if raw_custom_name == "Đang lấy tên file...":
+            raw_custom_name = ""
+        custom_name = self.safe_filename(raw_custom_name)
+        if custom_name:
+            self._set_filename_display(custom_name)
+
         want_video = self.opt_video.get()
         want_audio = self.opt_audio.get()
         want_image = self.opt_image.get()
         quality = self.selected_quality
         audio_format = self.selected_audio_format
+        add_suffix = self.opt_quality_suffix.get()
 
         if not (want_video or want_audio or want_image):
             messagebox.showwarning("Chưa chọn định dạng", "Hãy tích chọn ít nhất 1 mục: Video, Audio hoặc Hình ảnh.")
@@ -1040,9 +1472,13 @@ class DownloaderApp:
 
         self.is_downloading = True
         self.download_btn.configure(state="disabled")
+        self.fetch_btn.configure(state="disabled")
+        self.edit_name_btn.configure(state="disabled")
         self.progress_bar["value"] = 0
         self.log("=" * 55)
         self.log(f"Bắt đầu xử lý link: {url}")
+        if custom_name:
+            self.log(f"Tên file sẽ lưu: {custom_name}")
         if want_video:
             self.log(f"Chất lượng Video: {dict(QUALITY_OPTIONS).get(quality, quality)}")
         if want_audio:
@@ -1050,12 +1486,18 @@ class DownloaderApp:
 
         thread = threading.Thread(
             target=self._download_worker,
-            args=(url, want_video, want_audio, want_image, quality, audio_format, output_dir),
+            args=(
+                url, want_video, want_audio, want_image, quality,
+                audio_format, output_dir, custom_name, add_suffix,
+            ),
             daemon=True,
         )
         thread.start()
 
-    def _download_worker(self, url, want_video, want_audio, want_image, quality, audio_format, output_dir):
+    def _download_worker(
+        self, url, want_video, want_audio, want_image, quality,
+        audio_format, output_dir, custom_name, add_suffix
+    ):
         url_lower = url.lower()
         is_douyin = ("douyin.com" in url_lower) or ("iesdouyin.com" in url_lower)
         is_tiktok = "tiktok.com" in url_lower
@@ -1076,21 +1518,25 @@ class DownloaderApp:
             if is_douyin:
                 try:
                     success_list = self._download_douyin_mobile(
-                        url, want_video, want_audio, want_image, quality, audio_format, output_dir
+                        url, want_video, want_audio, want_image, quality,
+                        audio_format, output_dir, custom_name, add_suffix
                     )
                 except Exception as mobile_err:
                     self.log(f"[Douyin Mobile thất bại] {mobile_err}")
                     self.log("Đang thử phương án dự phòng bằng yt-dlp...")
                     success_list = self._download_with_ytdlp(
-                        url, want_video, want_audio, want_image, quality, audio_format, output_dir, True
+                        url, want_video, want_audio, want_image, quality,
+                        audio_format, output_dir, True, custom_name, add_suffix
                     )
             elif is_tiktok and "/photo/" in resolved_url.lower():
                 success_list = self._download_tiktok_photo(
-                    resolved_url, want_video, want_audio, want_image, audio_format, output_dir
+                    resolved_url, want_video, want_audio, want_image,
+                    audio_format, output_dir, custom_name, add_suffix
                 )
             else:
                 success_list = self._download_with_ytdlp(
-                    resolved_url, want_video, want_audio, want_image, quality, audio_format, output_dir, False
+                    resolved_url, want_video, want_audio, want_image, quality,
+                    audio_format, output_dir, False, custom_name, add_suffix
                 )
 
             summary = ", ".join(success_list)
@@ -1105,7 +1551,13 @@ class DownloaderApp:
             self.log(f"[LỖI HỆ THỐNG] {e}")
         finally:
             self.is_downloading = False
-            self.root.after(0, lambda: self.download_btn.configure(state="normal"))
+
+            def _restore_buttons():
+                self.download_btn.configure(state="normal")
+                self.fetch_btn.configure(state="normal")
+                self.edit_name_btn.configure(state="normal")
+
+            self.root.after(0, _restore_buttons)
 
 
 if __name__ == "__main__":
